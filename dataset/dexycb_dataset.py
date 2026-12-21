@@ -35,8 +35,8 @@ Output di __getitem__ (dizionario):
     obj_id       int     id YCB (1..21, vedi YCB_CLASSES)
     is_right     bool    lato ORIGINALE della mano (False = sinistra, quindi specchiata)
     K            (3,3)   intrinseci della camera RGB (immagine intera, da calibrazione DexYCB)
-    crop_affine  (2,3)   immagine intera (specchiata se flip) -> crop; joints_2d = proiezione
-                         di joints_3d con K, seguita da crop_affine
+    crop_affine  (2,3)   immagine intera della camera virtuale (specchiata se flip, ruotata di rot)
+                         -> crop; joints_2d = proiezione di joints_3d con K, seguita da crop_affine
     meta         dict    scena, serial, frame, flip, rot
 
 L'augmentation si applica solo se viene passato un oggetto `augment` (solo training).
@@ -256,6 +256,13 @@ class DexYCBSubset(Dataset):
             size (float): lato in pixel del quadrato da ritagliare.
             rot_deg (float): angolo in gradi (0 senza augmentation).
             pivot (np.ndarray): punto principale (cx, cy) della camera.
+
+        Returns:
+            A (np.ndarray): 2x3, immagine intera -> crop (prima la rotazione R, poi il ritaglio C):
+                si usa per ritagliare immagine e depth e per trasformare i joint 2D originali.
+            C (np.ndarray): 2x3, immagine intera GIA' ruotata -> crop (solo il ritaglio): e' la
+                crop_affine restituita, coerente con le label 3D ruotate
+                (joints_2d = proiezione di joints_3d con K, seguita da C).
         """
         S = self.img_size
         s = S / size                                                   # scala del ritaglio
@@ -268,7 +275,7 @@ class DexYCBSubset(Dataset):
                       [0, s, S / 2 - s * c_r[1]]], dtype=np.float32)
         # A = prima R, poi C (matrici 3x3 per comporle, poi di nuovo 2x3).
         A = (np.vstack([C, [0, 0, 1]]) @ np.vstack([R, [0, 0, 1]]))[:2]
-        return A.astype(np.float32)
+        return A.astype(np.float32), C
 
     def __getitem__(self, i):
         # Prende (scena, telecamera, frame) dall'indice.
@@ -328,8 +335,8 @@ class DexYCBSubset(Dataset):
             center = center + np.asarray(p.get("shift", (0.0, 0.0)), np.float32) * size
             rot = p.get("rot", 0.0)
 
-        # Matrice del ritaglio A (2x3): immagine (specchiata se flip) -> crop img_size x img_size.
-        A = self._crop_affine(center, size, rot, self.K[serial][:2, 2])   # pivot = (cx, cy)
+        # A: immagine (specchiata se flip) -> crop, rotazione inclusa. C: solo ritaglio (crop_affine restituita).
+        A, C = self._crop_affine(center, size, rot, self.K[serial][:2, 2])   # pivot = (cx, cy)
         # Lato del crop in pixel (256).
         S = self.img_size
         # Immagine originale -> crop: prima lo specchio F (identita' per le destre), poi il ritaglio A.
@@ -373,7 +380,7 @@ class DexYCBSubset(Dataset):
             "obj_id": int(meta["ycb_ids"][grasp]),
             "is_right": is_right,
             "K": torch.from_numpy(self.K[serial]),
-            "crop_affine": torch.from_numpy(A),
+            "crop_affine": torch.from_numpy(C),
             "meta": {"scene": scene, "serial": serial, "frame": fid,
                      "flip": bool(flip), "rot": float(rot)},
         }
