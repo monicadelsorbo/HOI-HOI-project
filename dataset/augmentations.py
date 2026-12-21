@@ -12,7 +12,8 @@ class HandAugment:
     def __init__(self, brightness=0.4, contrast=0.4, saturation=0.4, hue=0.05,
                  blur_p=0.5, blur_kernel=9, blur_sigma=(0.1, 1.5), 
                  scale_f=0.3, shift_f=0.05,
-                 rot_f=30.0, rot_p=0.6):
+                 rot_f=30.0, rot_p=0.6,
+                 erase_p=0.0, erase_scale=(0.02, 0.08), erase_ratio=(0.3, 3.3), erase_value=(124, 116, 104)):
         # Color jitter: a ogni chiamata estrae 4 fattori casuali per luminosita', contrasto,
         # saturazione e tinta e li applica in ordine casuale. Hue piccola (0.05 = +-18 gradi) per non cambiare colore agli oggetti.
         self.color = v2.ColorJitter(brightness=brightness, contrast=contrast,
@@ -32,6 +33,12 @@ class HandAugment:
         # Rotazione nel piano: angolo rot_f * clip(N(0,1), -2, 2) gradi, applicata con probabilita' rot_p.
         self.rot_f = rot_f
         self.rot_p = rot_p
+
+        # Random Erasing (occlusione sintetica, Zhong et al. AAAI 2020): con probabilita' erase_p copre
+        # un rettangolo di area casuale in erase_scale (frazione del crop) e proporzioni in erase_ratio,
+        # riempito con il colore medio di ImageNet (dopo la normalizzazione vale 0). erase_p=0 -> spenta.
+        self.erase = v2.RandomErasing(p=erase_p, scale=erase_scale, ratio=erase_ratio,
+                                      value=list(erase_value))
 
     def sample_params(self):
         """Parametri geometrici: jitter della box (scala e spostamento) e rotazione nel piano, come HaMeR.
@@ -64,5 +71,6 @@ class HandAugment:
         x = torch.from_numpy(img).permute(2, 0, 1)
         x = self.color(x)
         x = self.blur(x)
+        x = self.erase(x)                     # dopo colore e blur: il rettangolo resta grigio neutro
         # Torna al formato (H, W, C) di NumPy che il dataset si aspetta.
         return x.permute(1, 2, 0).numpy()
