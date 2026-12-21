@@ -243,32 +243,31 @@ class DexYCBSubset(Dataset):
         """Restituisce il numero di campioni del dataset."""
         return len(self.index)
 
-    def _crop_affine(self, center, size, rot_deg):
-        """Prende il quadrato attorno alla mano, lo ruota di `rot_deg` gradi e lo ridimensiona a img_size x img_size.
+    def _crop_affine(self, center, size, rot_deg, pivot):
+        """Matrice A 2x3 immagine intera -> crop img_size x img_size.
+
+        Prima ruota l'immagine intera di rot_deg gradi attorno a `pivot` (il punto principale
+        (cx, cy)): cosi' la rotazione dei pixel coincide con la rotazione della scena 3D attorno
+        all'asse ottico (_rot_z). Poi ritaglia il quadrato di lato `size` centrato sul centro
+        della box ruotato, e lo scala a img_size.
 
         Args:
-            center (np.ndarray): centro (x, y) della mano in pixel nell'immagine originale.
+            center (np.ndarray): centro (x, y) della box nell'immagine intera.
             size (float): lato in pixel del quadrato da ritagliare.
-            rot_deg (float): angolo di rotazione in gradi (0 senza augmentation).
-
-        Returns:
-            np.ndarray: matrice affine A 2x3 float32 con le istruzioni del ritaglio: per ogni
-                punto (x, y) dell'immagine originale dice dove finisce nel crop, cioe'
-                [x', y'] = A @ [x, y, 1]. Le prime due colonne contengono rotazione e scala,
-                la terza la traslazione che porta il centro della mano al centro del crop.
-                Va passata a cv2.warpAffine per immagine e profondita' e usata per trasformare
-                i joint 2D.
+            rot_deg (float): angolo in gradi (0 senza augmentation).
+            pivot (np.ndarray): punto principale (cx, cy) della camera.
         """
-        # Fattore di ridimensionamento: il quadrato di `size` pixel deve diventare img_size pixel.
-        # Esempio: size = 160, img_size = 256 -> s = 1.6 (ingrandisce);
-        #          size = 400, img_size = 256 -> s = 0.64 (rimpicciolisce).
-        s = self.img_size / size
-        # Matrice 2x3 che ruota di rot_deg gradi e scala di s attorno a `center`:
-        # il centro della mano resta fermo nella sua posizione originale. Restituisce solo la matrice.
-        A = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), rot_deg, s)
-        # Aggiunge allo spostamento (colonna 2) la traslazione che porta il centro della mano
-        # da `center` al centro del crop (img_size/2, img_size/2). Rotazione e scala restano invariate.
-        A[:, 2] += self.img_size / 2 - center
+        S = self.img_size
+        s = S / size                                                   # scala del ritaglio
+        # 1) Rotazione dell'immagine intera attorno al punto principale (scala 1).
+        R = cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), rot_deg, 1.0)
+        # 2) Il centro della box ruota insieme all'immagine.
+        c_r = R[:, :2] @ center + R[:, 2]
+        # 3) Ritaglio: scala s e centro ruotato -> centro del crop (S/2, S/2).
+        C = np.array([[s, 0, S / 2 - s * c_r[0]],
+                      [0, s, S / 2 - s * c_r[1]]], dtype=np.float32)
+        # A = prima R, poi C (matrici 3x3 per comporle, poi di nuovo 2x3).
+        A = (np.vstack([C, [0, 0, 1]]) @ np.vstack([R, [0, 0, 1]]))[:2]
         return A.astype(np.float32)
 
     def __getitem__(self, i):
@@ -330,7 +329,7 @@ class DexYCBSubset(Dataset):
             rot = p.get("rot", 0.0)
 
         # Matrice del ritaglio A (2x3): immagine (specchiata se flip) -> crop img_size x img_size.
-        A = self._crop_affine(center, size, rot)
+        A = self._crop_affine(center, size, rot, self.K[serial][:2, 2])   # pivot = (cx, cy)
         # Lato del crop in pixel (256).
         S = self.img_size
         # Immagine originale -> crop: prima lo specchio F (identita' per le destre), poi il ritaglio A.
@@ -354,6 +353,7 @@ class DexYCBSubset(Dataset):
             mano_pose[:3] = _rotate_global_orient(mano_pose[:3], Rz)
             # Ruota la posa dell'oggetto: rotazione R -> Rz @ R, posizione t -> Rz @ t.
             obj_pose = np.concatenate([Rz @ obj_pose[:, :3], (Rz @ obj_pose[:, 3])[:, None]], 1)
+            # TODO: mano_trans (la rotazione MANO avviene attorno al giunto radice, che dipende da beta)
 
         if self.augment is not None:
             img_c = self.augment.photometric(np.ascontiguousarray(img_c))
