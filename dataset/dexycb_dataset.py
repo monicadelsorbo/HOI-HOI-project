@@ -1,39 +1,45 @@
 """
-Dataset PyTorch per il subset DexYCB (soggetto 01).
+Dataset PyTorch per il subset DexYCB del progetto (soggetto 20200709-subject-01).
 
-Struttura attesa (formato originale DexYCB, senza cartella del soggetto):
+Struttura attesa in dataset_dir (es. /content/data/20200709-subject-01), formato originale DexYCB:
 
-    data/raw/dex-ycb/
-        20200709_141754/                  # una scena (sequenza)
-            meta.yml                      # ycb_ids, ycb_grasp_ind, mano_sides, ...
-            836212060125/                 # una telecamera (serial)
-                color_000000.jpg
-                aligned_depth_to_color_000000.png
-                labels_000000.npz         # pose_y, pose_m, joint_3d, joint_2d (+ seg, non usata)
-            ...
+    20200709_141754/                      # una sequenza
+        meta.yml                          # ycb_ids, ycb_grasp_ind, mano_sides, mano_calib, ...
+        836212060125/                     # una telecamera (serial)
+            color_000000.jpg
+            aligned_depth_to_color_000000.png
+            labels_000000.npz             # seg, pose_y, pose_m, joint_3d, joint_2d
+        ...
 
-Lo split per scena si legge da dataset/splits/split_s01.json
-(prodotto da make_val_test_split.py).
+Lo split per sequenza si legge da dataset/splits/split_s01_seed0.json
+(prodotto da dataset/make_dataset_split.py).
 
 Ogni campione e' un crop quadrato centrato sulla mano (default 256x256, come HaMeR),
-con le etichette riportate nel sistema del crop:
+con le etichette riportate nel sistema del crop.
+
+Mani sinistre: vengono specchiate in destre (flip_left=True, come HaMeR). Lo specchio e' fatto
+sull'immagine intera attorno alla colonna cx del punto principale, PRIMA del crop: cosi' coincide
+esattamente con X -> -X nel sistema camera e le label 2D e 3D restano coerenti. Per questi campioni
+tutte le label e crop_affine si riferiscono alla scena specchiata (meta["flip"] = True); K non cambia.
+
+Output di __getitem__ (dizionario):
 
     img          (3,H,W) float, normalizzata con media/std ImageNet
     depth        (1,H,W) float, metri, 0 = nessuna misura (stesso crop dell'RGB)
     joints_2d    (21,2)  pixel nel crop
-    joints_3d    (21,3)  metri, sistema della camera (dopo eventuale rotazione/flip)
+    joints_3d    (21,3)  metri, sistema della camera (dopo eventuale flip/rotazione)
     mano_pose    (48,)   asse-angolo: 3 rotazione globale + 45 dita (15 giunti x 3), formato HaMeR
-    mano_betas   (10,)   forma della mano MANO del soggetto (da calibration/mano_<nome>/mano.yml)
-    mano_trans   (3,)    traslazione MANO originale (NON aggiornata da rotazione/flip)
-    obj_pose     (3,4)   [R|t] dell'oggetto afferrato, sistema della camera
+    mano_betas   (10,)   forma della mano del soggetto (da calibration/mano_<nome>/mano.yml)
+    mano_trans   (3,)    traslazione MANO originale (TODO: non ancora aggiornata da flip/rotazione)
+    obj_pose     (3,4)   [R|t] dell'oggetto afferrato, sistema della camera (dopo eventuale flip/rotazione)
     obj_id       int     id YCB (1..21, vedi YCB_CLASSES)
-    is_right     bool    lato originale della mano
+    is_right     bool    lato ORIGINALE della mano (False = sinistra, quindi specchiata)
     K            (3,3)   intrinseci della camera RGB (immagine intera, da calibrazione DexYCB)
-    crop_affine  (2,3)   trasformazione immagine intera -> crop
+    crop_affine  (2,3)   immagine intera (specchiata se flip) -> crop; joints_2d = proiezione
+                         di joints_3d con K, seguita da crop_affine
     meta         dict    scena, serial, frame, flip, rot
 
-Le mani sinistre vengono specchiate in destre (flip_left=True), come fa HaMeR.
-L'augmentation si applica solo se viene passato un oggetto `augment`.
+L'augmentation si applica solo se viene passato un oggetto `augment` (solo training).
 """
 
 import glob
@@ -122,6 +128,7 @@ class DexYCBSubset(Dataset):
     def __init__(self, dataset_dir, split_file, mano_dir, split="train", img_size=256, bbox_scale=2.0,
                  frame_stride=1, flip_left=True, augment=None, calib_dir="dataset/calibration"):
         """
+        Argomenti:
         dataset_dir:   cartella con le sequenze (es. data/raw/dex-ycb)
         split_file:    json con chiavi train/val/test -> liste di sequenze
         mano_dir:      cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl (obbligatorio: ognuno mette la sua)
@@ -134,6 +141,21 @@ class DexYCBSubset(Dataset):
                        Passatelo solo al dataset di training.
         calib_dir:     cartella della calibrazione DexYCB, con intrinsics/<serial>_640x480.yml
                        e mano_<nome>/mano.yml (betas del soggetto)
+
+        Attributi della classe:
+        dataset_dir:  str            /content/data/20200709-subject-01
+        calib_dir:    str            dataset/calibration
+        split:        str
+        img_size:     int            256
+        bbox_scale:   dec            2.0
+        flip_left:    bool
+        augment:      oggetto        HandAugment/None
+        scenes:       lista di str   (nomi delle sequenze dello split)
+        meta:         diz di diz     (La chiave esterna è il nome della sequenza, il valore è un piccolo dizionario con le 4 informazioni lette da meta.yml, cioè ycb_ids, grasp_ind, side e mano_calib.)
+        K:            dizionario     (La chiave è il serial di una delle 8 camere e il valore è una matrice Numpy 3x3 contenente gli intrinseci)  
+        mano_pca:     dizionario     (chiave right/left e valore una tupla (componenti, media)=(array 45×45,  array (45,)) )
+        betas:        dizionario     (chiave: nome della calibrazione MANO, nel nostro caso '20200709_140042_subject-01_right'; valore: array di 10 numeri)
+        index:        lista di tuple (scene, camera, frame) per ogni campione con mano annotata  
         """
         # Cartella radice del dataset: tutti i percorsi dei file partono da qui.
         self.dataset_dir = dataset_dir
@@ -147,7 +169,7 @@ class DexYCBSubset(Dataset):
         self.bbox_scale = bbox_scale
         # Se True, specchia le mani sinistre (immagine, joint e parametri MANO) in destre.
         self.flip_left = flip_left
-        # Oggetto di augmentation (None per validation e test: crop "puliti").
+        # Oggetto di augmentation (None per validation e test).
         self.augment = augment
 
         # Lista delle scene (nomi delle cartelle di sequenza) di questo split, dal file json.
@@ -164,6 +186,7 @@ class DexYCBSubset(Dataset):
         self.betas = self._load_betas()
         # Elenco di tutti i campioni (scena, telecamera, frame) con mano annotata, uno ogni frame_stride.
         self.index = self._build_index(frame_stride)
+
 
     # ------------------------------------------------------------------ indice
     def _load_meta(self, scene):
@@ -260,9 +283,9 @@ class DexYCBSubset(Dataset):
         depth_path = os.path.join(cam_dir, f"aligned_depth_to_color_{fid:06d}.png")
         depth = (cv2.imread(depth_path, cv2.IMREAD_ANYDEPTH).astype(np.float32) / 1000.0
                  if os.path.exists(depth_path) else np.zeros(img.shape[:2], np.float32))
+
         # Carica la label (joint 2D/3D, parametri MANO, posa degli oggetti).
         lab = np.load(os.path.join(cam_dir, f"labels_{fid:06d}.npz"))
-
         j2d = lab["joint_2d"][0].astype(np.float32)  # joint 2D (pixel, immagine intera)
         j3d = lab["joint_3d"][0].astype(np.float32)  # joint 3D (metri, sistema della camera)
         pose_m = lab["pose_m"][0].astype(np.float32)  # parametri MANO (51 numeri)
@@ -275,28 +298,49 @@ class DexYCBSubset(Dataset):
         obj_pose = lab["pose_y"][grasp].astype(np.float32)
         is_right = meta["side"] == "right"  # True se la mano e' destra
 
-        # Bounding box quadrato dai keypoint 2D.
+        # Flip delle mani sinistre (HaMeR vede solo destre), fatto PRIMA del crop.
+        # Specchiare in 3D (X -> -X) equivale a specchiare l'immagine attorno alla colonna cx
+        # del punto principale: u = fx*X/Z + cx  ->  u' = 2*cx - u.
+        flip = self.flip_left and not is_right
+        # F: immagine originale -> immagine specchiata (identita' se la mano e' destra).
+        F = np.eye(3, dtype=np.float32) 
+        if flip:
+            cx = self.K[serial][0, 2]
+            F = np.array([[-1, 0, 2 * cx], [0, 1, 0], [0, 0, 1]], dtype=np.float32)
+            j2d[:, 0] = 2 * cx - j2d[:, 0]                 # joint 2D nell'immagine specchiata
+            j3d[:, 0] *= -1                                # joint 3D: X -> -X
+            mano_pose = _flip_mano_pose(mano_pose)         # asse-angolo: (x, y, z) -> (x, -y, -z)
+            M = np.diag([-1, 1, 1]).astype(np.float32)     # oggetto: R -> M R M, t -> M t
+            obj_pose = np.concatenate([M @ obj_pose[:, :3] @ M, (M @ obj_pose[:, 3])[:, None]], 1)
+            # TODO: mano_trans
+
+        # Bounding box quadrata dai joint 2D (gia' specchiati se flip):
+        # centro del rettangolo che contiene i 21 joint, lato = lato piu' lungo x bbox_scale.
         lo, hi = j2d.min(0), j2d.max(0)
         center = (lo + hi) / 2
         size = float((hi - lo).max()) * self.bbox_scale
 
-        rot, flip = 0.0, (self.flip_left and not is_right)
+        # Augmentation geometriche: modificano la box (scala, spostamento) e scelgono l'angolo,
+        # PRIMA del crop. Il flip non e' casuale: lo decide solo il lato della mano (sopra).
+        rot = 0.0
         if self.augment is not None:
             p = self.augment.sample_params()
             size *= p.get("scale", 1.0)
             center = center + np.asarray(p.get("shift", (0.0, 0.0)), np.float32) * size
             rot = p.get("rot", 0.0)
-            flip = flip != p.get("flip", False)  # flip casuale opzionale
 
-        # Istruzioni del ritaglio: quadrato attorno alla mano, ruotato di rot gradi e ridimensionato a img_size x img_size.
+        # Matrice del ritaglio A (2x3): immagine (specchiata se flip) -> crop img_size x img_size.
         A = self._crop_affine(center, size, rot)
-        # Lato del crop in pixel (256), abbreviato per comodita'.
+        # Lato del crop in pixel (256).
         S = self.img_size
-        # Ritaglia l'immagine RGB applicando A; INTER_LINEAR interpola i colori per avere un'immagine liscia.
-        img_c = cv2.warpAffine(img, A, (S, S), flags=cv2.INTER_LINEAR)
-        # Ritaglia la profondita' con la stessa A; INTER_NEAREST copia il pixel piu' vicino per non inventare profondita' a meta' tra mano e sfondo.
-        depth_c = cv2.warpAffine(depth, A, (S, S), flags=cv2.INTER_NEAREST)
-        # Applica A ai 21 joint 2D, cosi' passano dalle coordinate dell'immagine intera a quelle del crop e restano sopra la mano.
+        # Immagine originale -> crop: prima lo specchio F (identita' per le destre), poi il ritaglio A.
+        # Si compongono come matrici 3x3 (aggiungendo la riga [0, 0, 1]) e si torna a 2x3 per warpAffine.
+        A_img = (np.vstack([A, [0, 0, 1]]) @ F)[:2]
+        # RGB: INTER_LINEAR interpola i colori; depth: INTER_NEAREST copia il pixel piu' vicino,
+        # per non inventare profondita' a meta' tra mano e sfondo.
+        img_c = cv2.warpAffine(img, A_img, (S, S), flags=cv2.INTER_LINEAR)
+        depth_c = cv2.warpAffine(depth, A_img, (S, S), flags=cv2.INTER_NEAREST)
+        # Joint 2D: sono gia' nell'immagine specchiata, quindi basta A.
         j2d_c = j2d @ A[:, :2].T + A[:, 2]
 
         # Rotazione nel piano: se l'immagine e' stata ruotata di rot gradi, le etichette 3D vanno ruotate
@@ -310,21 +354,6 @@ class DexYCBSubset(Dataset):
             mano_pose[:3] = _rotate_global_orient(mano_pose[:3], Rz)
             # Ruota la posa dell'oggetto: rotazione R -> Rz @ R, posizione t -> Rz @ t.
             obj_pose = np.concatenate([Rz @ obj_pose[:, :3], (Rz @ obj_pose[:, 3])[:, None]], 1)
-
-        # Flip orizzontale (mani sinistre -> destre, come HaMeR): si specchia tutto lungo l'asse x.
-        if flip:
-            # Specchia crop RGB e profondita' (colonne in ordine inverso).
-            img_c, depth_c = img_c[:, ::-1], depth_c[:, ::-1]
-            # Joint 2D: la colonna x diventa S - 1 - x (il pixel 0 va in 255 e viceversa).
-            j2d_c[:, 0] = S - 1 - j2d_c[:, 0]
-            # Joint 3D: specchiare l'immagine equivale a cambiare segno alla coordinata x nella camera.
-            j3d[:, 0] *= -1
-            # Parametri MANO in asse-angolo: per ogni giunto (x, y, z) -> (x, -y, -z), una sinistra diventa destra.
-            mano_pose = _flip_mano_pose(mano_pose)
-            # Matrice di specchiatura x -> -x.
-            M = np.diag([-1, 1, 1]).astype(np.float32)
-            # Posa dell'oggetto specchiata: R -> M R M, t -> M t (vale per la mesh dell'oggetto specchiata).
-            obj_pose = np.concatenate([M @ obj_pose[:, :3] @ M, (M @ obj_pose[:, 3])[:, None]], 1)
 
         if self.augment is not None:
             img_c = self.augment.photometric(np.ascontiguousarray(img_c))

@@ -16,6 +16,8 @@ YCB = {1: "002_master_chef_can", 2: "003_cracker_box", 3: "004_sugar_box",
        13: "024_bowl", 14: "025_mug", 15: "035_power_drill", 16: "036_wood_block",
        17: "037_scissors", 18: "040_large_marker", 19: "051_large_clamp",
        20: "052_extra_large_clamp", 21: "061_foam_brick"}
+
+# Associa a ogni oggetto a uno dei 5 gruppi di forma: scatole, cilindri, contenitori, sottili, attrezzi
 GROUP = {**{i: "scatole" for i in (2, 3, 7, 8, 16, 21)},
          **{i: "cilindri" for i in (1, 4, 6, 9)},
          **{i: "contenitori" for i in (5, 11, 12, 13, 14)},
