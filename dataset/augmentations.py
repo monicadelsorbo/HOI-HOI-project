@@ -11,7 +11,8 @@ from torchvision.transforms import v2
 class HandAugment:
     def __init__(self, brightness=0.4, contrast=0.4, saturation=0.4, hue=0.05,
                  blur_p=0.5, blur_kernel=9, blur_sigma=(0.1, 1.5), 
-                 scale_f=0.3, shift_f=0.05):
+                 scale_f=0.3, shift_f=0.05,
+                 rot_f=30.0, rot_p=0.6):
         # Color jitter: a ogni chiamata estrae 4 fattori casuali per luminosita', contrasto,
         # saturazione e tinta e li applica in ordine casuale. Hue piccola (0.05 = +-18 gradi) per non cambiare colore agli oggetti.
         self.color = v2.ColorJitter(brightness=brightness, contrast=contrast,
@@ -28,13 +29,28 @@ class HandAugment:
         self.scale_f = scale_f
         self.shift_f = shift_f
 
+        # Rotazione nel piano: angolo rot_f * clip(N(0,1), -2, 2) gradi, applicata con probabilita' rot_p.
+        self.rot_f = rot_f
+        self.rot_p = rot_p
+
     def sample_params(self):
-        """Parametri geometrici. Passo 2: jitter di scala e posizione della box (come HaMeR)."""
+        """Parametri geometrici: jitter della box (scala e spostamento) e rotazione nel piano, come HaMeR.
+
+        Returns:
+            dict: "scale" (fattore del lato della box), "shift" (spostamento del centro in frazioni
+                del lato), "rot" (gradi, 0 nel 40% dei casi), "flip" (sempre False: il flip lo decide
+                solo il lato della mano, nel dataset).
+        """
         # 3 numeri da N(0,1) con il generatore di PyTorch, tagliati in [-1, 1].
         z = torch.randn(3).clamp(-1.0, 1.0)
         scale = 1.0 + self.scale_f * float(z[0])
         shift = (self.shift_f * float(z[1]), self.shift_f * float(z[2]))
-        return {"scale": scale, "shift": shift, "rot": 0.0, "flip": False}
+
+        rot = 0.0
+        if float(torch.rand(1)) < self.rot_p:                    # applicata nel 60% dei casi
+            rot = self.rot_f * float(torch.randn(1).clamp(-2.0, 2.0))
+
+        return {"scale": scale, "shift": shift, "rot": rot, "flip": False}
 
     def photometric(self, img):
         """Augmentation di colore sul crop.
