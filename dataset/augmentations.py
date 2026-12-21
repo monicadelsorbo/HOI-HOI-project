@@ -10,18 +10,31 @@ from torchvision.transforms import v2
 
 class HandAugment:
     def __init__(self, brightness=0.4, contrast=0.4, saturation=0.4, hue=0.05,
-                 blur_p=0.5, blur_kernel=9, blur_sigma=(0.1, 1.5)):
-        # Color jitter: a ogni chiamata estrae fattori casuali per luminosita', contrasto,
-        # saturazione e tinta. Hue piccola (0.05 = +-18 gradi) per non cambiare colore agli oggetti.
+                 blur_p=0.5, blur_kernel=9, blur_sigma=(0.1, 1.5), 
+                 scale_f=0.3, shift_f=0.05):
+        # Color jitter: a ogni chiamata estrae 4 fattori casuali per luminosita', contrasto,
+        # saturazione e tinta e li applica in ordine casuale. Hue piccola (0.05 = +-18 gradi) per non cambiare colore agli oggetti.
         self.color = v2.ColorJitter(brightness=brightness, contrast=contrast,
                                     saturation=saturation, hue=hue)
+
         # Gaussian blur applicato con probabilita' blur_p; sigma estratto in blur_sigma a ogni chiamata.
+        # Ogni pixel viene sostituito con una media pesata dei pixel in una finestra 9×9 attorno a lui. I pesi seguono una gaussiana: il pixel centrale pesa di più, quelli lontani sempre meno. A ogni chiamata σ viene estratto tra 0,1 e 1,5.
+        # Nota: kernel_size deve essere dispari, così la finestra ha un pixel centrale;
         self.blur = v2.RandomApply(
             [v2.GaussianBlur(kernel_size=blur_kernel, sigma=blur_sigma)], p=blur_p)
 
+        # Jitter della box: scala in [1 - scale_f, 1 + scale_f], spostamento del centro
+        # fino a +-shift_f volte il lato della box (valori 0 = nessun jitter).
+        self.scale_f = scale_f
+        self.shift_f = shift_f
+
     def sample_params(self):
-        """Parametri geometrici. Passo 1: valori neutri, nessuna modifica della geometria."""
-        return {"scale": 1.0, "shift": (0.0, 0.0), "rot": 0.0, "flip": False}
+        """Parametri geometrici. Passo 2: jitter di scala e posizione della box (come HaMeR)."""
+        # 3 numeri da N(0,1) con il generatore di PyTorch, tagliati in [-1, 1].
+        z = torch.randn(3).clamp(-1.0, 1.0)
+        scale = 1.0 + self.scale_f * float(z[0])
+        shift = (self.shift_f * float(z[1]), self.shift_f * float(z[2]))
+        return {"scale": scale, "shift": shift, "rot": 0.0, "flip": False}
 
     def photometric(self, img):
         """Augmentation di colore sul crop.
