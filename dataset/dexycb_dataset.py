@@ -39,6 +39,12 @@ Output di __getitem__ (dizionario):
                          -> crop; joints_2d = proiezione di joints_3d con K, seguita da crop_affine
     meta         dict    scena, serial, frame, flip, rot
 
+    contact          bool    la mano tocca un oggetto in questo istante (soglia tau_mm)
+    active_obj_id    int     id YCB dell'oggetto attivo, -1 se nessun contatto
+    active_obj_pose  (3,4)   [R|t] dell'oggetto attivo, trasformata come obj_pose; zeri se nessuno
+    contact_dist     float   distanza minima con segno (mm) dall'oggetto attivo, o dall'afferrato
+                             se non c'e' contatto (troncata a 20)
+
 L'augmentation si applica solo se viene passato un oggetto `augment` (solo training).
 """
 
@@ -126,7 +132,8 @@ def _flip_mano_pose(pose):
 
 class DexYCBSubset(Dataset):
     def __init__(self, dataset_dir, split_file, mano_dir, split="train", img_size=256, bbox_scale=2.0,
-                 frame_stride=1, flip_left=True, augment=None, calib_dir="dataset/calibration"):
+                 frame_stride=1, flip_left=True, augment=None, calib_dir="dataset/calibration",
+                 contact_file=None, tau_mm=5.0):
         """
         Argomenti:
         dataset_dir:   cartella con le sequenze (es. data/raw/dex-ycb)
@@ -141,6 +148,9 @@ class DexYCBSubset(Dataset):
                        Passatelo solo al dataset di training.
         calib_dir:     cartella della calibrazione DexYCB, con intrinsics/<serial>_640x480.yml
                        e mano_<nome>/mano.yml (betas del soggetto)
+        contact_file:  .npz delle distanze mano-oggetto (dataset/contact.py, compute_contact_file);
+                       None = nessuna etichetta di contatto
+        tau_mm:        soglia di contatto in mm (5: vedi parte1/OGGETTO_ATTIVO.md)
 
         Attributi della classe:
         dataset_dir:  str            /content/data/20200709-subject-01
@@ -156,6 +166,7 @@ class DexYCBSubset(Dataset):
         mano_pca:     dizionario     (chiave right/left e valore una tupla (componenti, media)=(array 45×45,  array (45,)) )
         betas:        dizionario     (chiave: nome della calibrazione MANO, nel nostro caso '20200709_140042_subject-01_right'; valore: array di 10 numeri)
         index:        lista di tuple (scene, camera, frame) per ogni campione con mano annotata  
+        contact:      diz o None     ((scena, frame) -> (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm))
         """
         # Cartella radice del dataset: tutti i percorsi dei file partono da qui.
         self.dataset_dir = dataset_dir
@@ -186,6 +197,10 @@ class DexYCBSubset(Dataset):
         self.betas = self._load_betas()
         # Elenco di tutti i campioni (scena, telecamera, frame) con mano annotata, uno ogni frame_stride.
         self.index = self._build_index(frame_stride)
+
+        # Soglia di contatto e etichette dell'oggetto attivo per ogni istante (scena, frame), se c'e' il file.
+        self.tau_mm = tau_mm
+        self.contact = self._load_contact(contact_file, tau_mm) if contact_file is not None else None
 
 
     # ------------------------------------------------------------------ indice
@@ -238,6 +253,27 @@ class DexYCBSubset(Dataset):
                 betas[name] = np.array(yaml.load(f, Loader=yaml.FullLoader)["betas"], dtype=np.float32)
         return betas
 
+    def _load_contact(self, contact_file, tau_mm):
+        """Etichette dell'oggetto attivo per ogni istante delle scene dello split, dal file delle distanze.
+
+        Returns:
+            dict: {(scena, frame): (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm)}.
+        """
+        # Import qui: contact.py importa YCB_CLASSES da questo file (import circolare) e richiede trimesh.
+        from dataset.contact import CAP_MM, frame_labels
+        if not os.path.exists(contact_file):
+            raise FileNotFoundError(f"{contact_file} non esiste: crearlo con dataset.contact.compute_contact_file")
+        labels = {}
+        with np.load(contact_file) as z:                            # si leggono solo le scene dello split
+            for scene in self.scenes:
+                d_s = z[scene].astype(np.float32)                   # (F, n_obj, 778), mm, NaN = non annotato
+                grasp = self.meta[scene]["grasp_ind"]
+                for f in range(len(d_s)):
+                    a, _ = frame_labels(d_s[f], grasp, tau_mm)
+                    d = d_s[f, a if a >= 0 else grasp]              # oggetto attivo, altrimenti l'afferrato
+                    dist = CAP_MM if np.isnan(d).all() else float(np.nanmin(d))
+                    labels[(scene, f)] = (a, dist)
+        return labels
     # -------------------------------------------------------------- campione
     def __len__(self):
         """Restituisce il numero di campioni del dataset."""
@@ -300,8 +336,10 @@ class DexYCBSubset(Dataset):
         mano_pose = _pca_to_axis_angle(pose_m[:48], *self.mano_pca[meta["side"]])
         mano_trans = pose_m[48:51].copy()
         grasp = meta["grasp_ind"]  # indice dell'oggetto afferrato nella lista ycb_ids
-        # Tra le pose di tutti gli oggetti della scena teniamo solo quella dell'oggetto afferrato (Parte 3).
-        obj_pose = lab["pose_y"][grasp].astype(np.float32)
+        
+        # Pose [R|t] di TUTTI gli oggetti della scena (n_obj, 3, 4): si trasformano insieme (flip, rotazione),
+        # poi si prendono l'oggetto afferrato e l'oggetto attivo.
+        obj_poses = lab["pose_y"].astype(np.float32)
         is_right = meta["side"] == "right"  # True se la mano e' destra
 
         # Flip delle mani sinistre (HaMeR vede solo destre), fatto PRIMA del crop.
@@ -317,7 +355,7 @@ class DexYCBSubset(Dataset):
             j3d[:, 0] *= -1                                # joint 3D: X -> -X
             mano_pose = _flip_mano_pose(mano_pose)         # asse-angolo: (x, y, z) -> (x, -y, -z)
             M = np.diag([-1, 1, 1]).astype(np.float32)     # oggetto: R -> M R M, t -> M t
-            obj_pose = np.concatenate([M @ obj_pose[:, :3] @ M, (M @ obj_pose[:, 3])[:, None]], 1)
+            obj_poses = np.concatenate([M @ obj_poses[:, :, :3] @ M, (obj_poses[:, :, 3] @ M.T)[:, :, None]], 2)
             # TODO: mano_trans
 
         # Bounding box quadrata dai joint 2D (gia' specchiati se flip):
@@ -359,7 +397,7 @@ class DexYCBSubset(Dataset):
             # Ruota l'orientamento globale della mano MANO (primi 3 valori); le dita sono relative al polso e non cambiano.
             mano_pose[:3] = _rotate_global_orient(mano_pose[:3], Rz)
             # Ruota la posa dell'oggetto: rotazione R -> Rz @ R, posizione t -> Rz @ t.
-            obj_pose = np.concatenate([Rz @ obj_pose[:, :3], (Rz @ obj_pose[:, 3])[:, None]], 1)
+            obj_poses = np.concatenate([Rz @ obj_poses[:, :, :3], (obj_poses[:, :, 3] @ Rz.T)[:, :, None]], 2)
             # TODO: mano_trans (la rotazione MANO avviene attorno al giunto radice, che dipende da beta)
 
         if self.augment is not None:
@@ -368,7 +406,7 @@ class DexYCBSubset(Dataset):
         # Pixel da 0-255 a 0-1, poi normalizzati con media e std ImageNet (come richiede il backbone ViT di HaMeR).
         img_t = (np.ascontiguousarray(img_c).astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
 
-        return {
+        out = {
             "img": torch.from_numpy(img_t.transpose(2, 0, 1).copy()),
             "depth": torch.from_numpy(np.ascontiguousarray(depth_c)[None].copy()),
             "joints_2d": torch.from_numpy(j2d_c.astype(np.float32)),
@@ -376,7 +414,7 @@ class DexYCBSubset(Dataset):
             "mano_pose": torch.from_numpy(mano_pose.astype(np.float32)),
             "mano_betas": torch.from_numpy(self.betas[meta["mano_calib"]]),
             "mano_trans": torch.from_numpy(mano_trans),
-            "obj_pose": torch.from_numpy(obj_pose.astype(np.float32)),
+            "obj_pose": torch.from_numpy(obj_poses[grasp]),
             "obj_id": int(meta["ycb_ids"][grasp]),
             "is_right": is_right,
             "K": torch.from_numpy(self.K[serial]),
@@ -384,3 +422,12 @@ class DexYCBSubset(Dataset):
             "meta": {"scene": scene, "serial": serial, "frame": fid,
                      "flip": bool(flip), "rot": float(rot)},
         }
+
+        # Oggetto attivo (solo con il file dei contatti): l'etichetta e' dell'istante, uguale per le 8 camere.
+        if self.contact is not None:
+            a, dist = self.contact.get((scene, fid), (-1, float("nan")))
+            out["contact"] = a >= 0
+            out["active_obj_id"] = int(meta["ycb_ids"][a]) if a >= 0 else -1
+            out["active_obj_pose"] = torch.from_numpy(obj_poses[a] if a >= 0 else np.zeros((3, 4), np.float32))
+            out["contact_dist"] = torch.tensor(dist, dtype=torch.float32)
+        return out
