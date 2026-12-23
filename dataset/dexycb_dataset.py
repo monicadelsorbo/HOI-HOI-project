@@ -74,13 +74,14 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 def _rot_z(deg):
-    """Rotazione attorno all'asse ottico coerente con cv2.getRotationMatrix2D(angle=deg)."""
+    """Ritorna la matrice per la rotazione di un punto 3D di deg gradi attorno all'asse z della camera (asse ottico)"""
     a = np.deg2rad(deg)
     c, s = np.cos(a), np.sin(a)
     return np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]], dtype=np.float32)
 
 
 def _rotate_global_orient(aa, R):
+    """ Ruota l'orientamento del polso con la matrice ricavta _rot_z(deg) """
     Rg, _ = cv2.Rodrigues(aa.astype(np.float64))
     out, _ = cv2.Rodrigues(R.astype(np.float64) @ Rg)
     return out.reshape(3).astype(np.float32)
@@ -90,7 +91,7 @@ def _load_mano_pca(mano_dir):
     """Legge dai pkl ufficiali di MANO la base PCA delle dita, per mano destra e sinistra.
 
     Args:
-        mano_dir (str): cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl (es. su Google Drive).
+        mano_dir (str): cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl 
 
     Returns:
         dict: {"right": (components (45, 45), mean (45,)), "left": (...)}.
@@ -124,11 +125,35 @@ def _pca_to_axis_angle(pose_pca, components, mean):
 
 
 def _flip_mano_pose(pose):
-    """Specchia i parametri MANO asse-angolo (sinistra <-> destra): (x, -y, -z) per giunto."""
+    """Trasforma la posa MANO della mano sinistra nella posa della mano destra (la specchia): (x, -y, -z) per giunto."""
     pose = pose.reshape(-1, 3).copy()
     pose[:, 1:] *= -1
     return pose.reshape(-1)
 
+def _mano_root_joints(mano_dir, betas):
+    """Polso della mano MANO a riposo, J0(beta), per ogni lato e calibrazione.
+
+    In MANO la posa ruota tutto attorno al polso (giunto 0), quindi polso = J0(beta) + trans,
+    con J0(beta) = J_regressor[0] @ (v_template + shapedirs @ beta): dipende solo dalla forma.
+
+    Args:
+        mano_dir (str): cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl.
+        betas (dict): {nome calibrazione: beta (10,)}.
+
+    Returns:
+        dict: {(lato, nome calibrazione): J0 (3,) in metri}.
+    """
+    root = {}
+    for side in ("right", "left"):
+        with open(os.path.join(mano_dir, f"MANO_{side.upper()}.pkl"), "rb") as f:
+            data = pickle.load(f, encoding="latin1")
+        jr = data["J_regressor"]                                              # (16, 778), di solito matrice sparsa
+        j_reg0 = np.asarray(jr.toarray() if hasattr(jr, "toarray") else jr, np.float32)[0]  # pesi del polso (778,)
+        v_template = np.asarray(data["v_template"], np.float32)              # (778, 3) mano media a riposo, metri
+        shapedirs = np.asarray(data["shapedirs"], np.float32)                # (778, 3, 10) direzioni di forma
+        for name, b in betas.items():
+            root[(side, name)] = j_reg0 @ (v_template + shapedirs @ b)       # (3,)
+    return root
 
 class DexYCBSubset(Dataset):
     def __init__(self, dataset_dir, split_file, mano_dir, split="train", img_size=256, bbox_scale=2.0,
@@ -138,7 +163,7 @@ class DexYCBSubset(Dataset):
         Argomenti:
         dataset_dir:   cartella con le sequenze (es. data/raw/dex-ycb)
         split_file:    json con chiavi train/val/test -> liste di sequenze
-        mano_dir:      cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl (obbligatorio: ognuno mette la sua)
+        mano_dir:      cartella con MANO_RIGHT.pkl e MANO_LEFT.pkl
         split:         'train', 'val' o 'test'
         img_size:      lato in pixel del crop quadrato restituito (256, come HaMeR)
         bbox_scale:    quanto allargare il box dei keypoint per includere contesto attorno alla mano
@@ -150,7 +175,7 @@ class DexYCBSubset(Dataset):
                        e mano_<nome>/mano.yml (betas del soggetto)
         contact_file:  .npz delle distanze mano-oggetto (dataset/contact.py, compute_contact_file);
                        None = nessuna etichetta di contatto
-        tau_mm:        soglia di contatto in mm (5: vedi parte1/OGGETTO_ATTIVO.md)
+        tau_mm:        soglia di contatto in mm (5)
 
         Attributi della classe:
         dataset_dir:  str            /content/data/20200709-subject-01
@@ -160,12 +185,13 @@ class DexYCBSubset(Dataset):
         bbox_scale:   dec            2.0
         flip_left:    bool
         augment:      oggetto        HandAugment/None
-        scenes:       lista di str   (nomi delle sequenze dello split)
+        scenes:       lista di str   nomi delle sequenze dello split ricavate dal json
         meta:         diz di diz     (La chiave esterna è il nome della sequenza, il valore è un piccolo dizionario con le 4 informazioni lette da meta.yml, cioè ycb_ids, grasp_ind, side e mano_calib.)
         K:            dizionario     (La chiave è il serial di una delle 8 camere e il valore è una matrice Numpy 3x3 contenente gli intrinseci)  
         mano_pca:     dizionario     (chiave right/left e valore una tupla (componenti, media)=(array 45×45,  array (45,)) )
         betas:        dizionario     (chiave: nome della calibrazione MANO, nel nostro caso '20200709_140042_subject-01_right'; valore: array di 10 numeri)
-        index:        lista di tuple (scene, camera, frame) per ogni campione con mano annotata  
+        root_j:       dizionario     ((lato, calibrazione) -> polso MANO a riposo J0(beta), (3,) in metri)    
+        index:        lista di tuple (scene, camera, frame) per ogni campione CON MANO ANNOTATA (quelle con joint2d=-1 non vengono considerate)  
         contact:      diz o None     ((scena, frame) -> (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm))
         """
         # Cartella radice del dataset: tutti i percorsi dei file partono da qui.
@@ -195,6 +221,8 @@ class DexYCBSubset(Dataset):
         self.mano_pca = _load_mano_pca(mano_dir)
         # Per ogni calibrazione MANO usata dalle scene: betas (10,) che descrivono la forma della mano.
         self.betas = self._load_betas()
+        # Polso MANO a riposo J0(beta) per lato e calibrazione: serve per ricavare mano_trans.
+        self.root_j = _mano_root_joints(mano_dir, self.betas)
         # Elenco di tutti i campioni (scena, telecamera, frame) con mano annotata, uno ogni frame_stride.
         self.index = self._build_index(frame_stride)
 
@@ -225,9 +253,10 @@ class DexYCBSubset(Dataset):
                 # I nomi hanno 6 cifre con zeri davanti: l'ordine alfabetico coincide con quello numerico.
                 label_files = sorted(glob.glob(os.path.join(camera_dir, "labels_*.npz")))
                 for path in label_files[::stride]:  # un file label ogni stride
-                    lab = np.load(path)  # carica la label
+                    with np.load(path) as lab:  # carica la label e chiude il file alla fine
+                        j2d = lab["joint_2d"]
                     # In DexYCB i joint 2D valgono -1 quando la mano non e' annotata: il frame si scarta.
-                    if not np.all(lab["joint_2d"] == -1):
+                    if not np.all(j2d == -1):
                         frame_id = int(os.path.basename(path)[7:13])  # "labels_000042.npz" -> 42
                         index.append((scene, camera, frame_id))
         return index
@@ -269,9 +298,9 @@ class DexYCBSubset(Dataset):
                 d_s = z[scene].astype(np.float32)                   # (F, n_obj, 778), mm, NaN = non annotato
                 grasp = self.meta[scene]["grasp_ind"]
                 for f in range(len(d_s)):
-                    a, _ = frame_labels(d_s[f], grasp, tau_mm)
-                    d = d_s[f, a if a >= 0 else grasp]              # oggetto attivo, altrimenti l'afferrato
-                    dist = CAP_MM if np.isnan(d).all() else float(np.nanmin(d))
+                    a, _ = frame_labels(d_s[f], grasp, tau_mm)  # frame_balels restituisce l'indice dell'oggetto attivo (-1 se nessuno), il secondo valore corrisponde a quanti oggetti sono in contatto.
+                    d = d_s[f, a if a >= 0 else grasp]              # d: le 778 distanze dell'oggetto attivo, oppure dell'afferrato se non c'è contatto.
+                    dist = CAP_MM if np.isnan(d).all() else float(np.nanmin(d)) # la distanza minima, ignorando i NaN (nanmin). Se sono tutte NaN (oggetto non annotato) si mette 20.
                     labels[(scene, f)] = (a, dist)
         return labels
     # -------------------------------------------------------------- campione
@@ -300,13 +329,13 @@ class DexYCBSubset(Dataset):
                 crop_affine restituita, coerente con le label 3D ruotate
                 (joints_2d = proiezione di joints_3d con K, seguita da C).
         """
-        S = self.img_size
-        s = S / size                                                   # scala del ritaglio
-        # 1) Rotazione dell'immagine intera attorno al punto principale (scala 1).
+        S = self.img_size # S = 256
+        s = S / size # scala del ritaglio
+        # Rotazione dell'immagine intera attorno al punto principale (scala 1) -> AUGMENTATION; se l'angolo è zero (no augmentation) la matrice è l'identità.
         R = cv2.getRotationMatrix2D((float(pivot[0]), float(pivot[1])), rot_deg, 1.0)
-        # 2) Il centro della box ruota insieme all'immagine.
+        # Il centro della box ruota insieme all'immagine.
         c_r = R[:, :2] @ center + R[:, 2]
-        # 3) Ritaglio: scala s e centro ruotato -> centro del crop (S/2, S/2).
+        # Ritaglio -> centro del crop (S/2, S/2).
         C = np.array([[s, 0, S / 2 - s * c_r[0]],
                       [0, s, S / 2 - s * c_r[1]]], dtype=np.float32)
         # A = prima R, poi C (matrici 3x3 per comporle, poi di nuovo 2x3).
@@ -320,52 +349,42 @@ class DexYCBSubset(Dataset):
         meta = self.meta[scene]
 
         # Carica immagine RGB e profondita'.
-        img = cv2.cvtColor(cv2.imread(os.path.join(cam_dir, f"color_{fid:06d}.jpg")),
-                           cv2.COLOR_BGR2RGB)
+        img = cv2.cvtColor(cv2.imread(os.path.join(cam_dir, f"color_{fid:06d}.jpg")),cv2.COLOR_BGR2RGB) #cv2.imread legge il jpg come array (480, 640, 3), ma in ordine BGR, cvtColor lo porta in RGB
         depth_path = os.path.join(cam_dir, f"aligned_depth_to_color_{fid:06d}.png")
-        depth = (cv2.imread(depth_path, cv2.IMREAD_ANYDEPTH).astype(np.float32) / 1000.0
+        depth = (cv2.imread(depth_path, cv2.IMREAD_ANYDEPTH).astype(np.float32) / 1000.0 #Divide per 1000 (mm → metri)
                  if os.path.exists(depth_path) else np.zeros(img.shape[:2], np.float32))
 
         # Carica la label (joint 2D/3D, parametri MANO, posa degli oggetti).
-        lab = np.load(os.path.join(cam_dir, f"labels_{fid:06d}.npz"))
-        j2d = lab["joint_2d"][0].astype(np.float32)  # joint 2D (pixel, immagine intera)
-        j3d = lab["joint_3d"][0].astype(np.float32)  # joint 3D (metri, sistema della camera)
-        pose_m = lab["pose_m"][0].astype(np.float32)  # parametri MANO (51 numeri)
+        with np.load(os.path.join(cam_dir, f"labels_{fid:06d}.npz")) as lab:
+            j2d = lab["joint_2d"][0].astype(np.float32)   # joint 2D (pixel, immagine intera)
+            j3d = lab["joint_3d"][0].astype(np.float32)   # joint 3D (metri, sistema della camera)
+            pose_m = lab["pose_m"][0].astype(np.float32)  # parametri MANO (51 numeri)
+            # Pose [R|t] di TUTTI gli oggetti della scena (n_obj, 3, 4): si trasformano insieme (flip, rotazione),
+            # poi si prendono l'oggetto afferrato e l'oggetto attivo.
+            obj_poses = lab["pose_y"].astype(np.float32)
         # pose_m = 3 rotazione globale + 45 coefficienti PCA + 3 traslazione: le dita vanno
         # convertite in asse-angolo con la base PCA del lato giusto, prima di ogni flip.
         mano_pose = _pca_to_axis_angle(pose_m[:48], *self.mano_pca[meta["side"]])
-        mano_trans = pose_m[48:51].copy()
         grasp = meta["grasp_ind"]  # indice dell'oggetto afferrato nella lista ycb_ids
         
-        # Pose [R|t] di TUTTI gli oggetti della scena (n_obj, 3, 4): si trasformano insieme (flip, rotazione),
-        # poi si prendono l'oggetto afferrato e l'oggetto attivo.
-        obj_poses = lab["pose_y"].astype(np.float32)
         is_right = meta["side"] == "right"  # True se la mano e' destra
 
-        # Flip delle mani sinistre (HaMeR vede solo destre), fatto PRIMA del crop.
-        # Specchiare in 3D (X -> -X) equivale a specchiare l'immagine attorno alla colonna cx
-        # del punto principale: u = fx*X/Z + cx  ->  u' = 2*cx - u.
+        # Flip delle mani sinistre 
         flip = self.flip_left and not is_right
-        # F: immagine originale -> immagine specchiata (identita' se la mano e' destra).
-        F = np.eye(3, dtype=np.float32) 
+        F = np.eye(3, dtype=np.float32) #matrice identità
         if flip:
-            cx = self.K[serial][0, 2]
+            cx = self.K[serial][0, 2] # centro della camera
             F = np.array([[-1, 0, 2 * cx], [0, 1, 0], [0, 0, 1]], dtype=np.float32)
             j2d[:, 0] = 2 * cx - j2d[:, 0]                 # joint 2D nell'immagine specchiata
             j3d[:, 0] *= -1                                # joint 3D: X -> -X
             mano_pose = _flip_mano_pose(mano_pose)         # asse-angolo: (x, y, z) -> (x, -y, -z)
             M = np.diag([-1, 1, 1]).astype(np.float32)     # oggetto: R -> M R M, t -> M t
             obj_poses = np.concatenate([M @ obj_poses[:, :, :3] @ M, (obj_poses[:, :, 3] @ M.T)[:, :, None]], 2)
-            # TODO: mano_trans
 
-        # Bounding box quadrata dai joint 2D (gia' specchiati se flip):
-        # centro del rettangolo che contiene i 21 joint, lato = lato piu' lungo x bbox_scale.
         lo, hi = j2d.min(0), j2d.max(0)
         center = (lo + hi) / 2
         size = float((hi - lo).max()) * self.bbox_scale
 
-        # Augmentation geometriche: modificano la box (scala, spostamento) e scelgono l'angolo,
-        # PRIMA del crop. Il flip non e' casuale: lo decide solo il lato della mano (sopra).
         rot = 0.0
         if self.augment is not None:
             p = self.augment.sample_params()
@@ -398,7 +417,12 @@ class DexYCBSubset(Dataset):
             mano_pose[:3] = _rotate_global_orient(mano_pose[:3], Rz)
             # Ruota la posa dell'oggetto: rotazione R -> Rz @ R, posizione t -> Rz @ t.
             obj_poses = np.concatenate([Rz @ obj_poses[:, :, :3], (obj_poses[:, :, 3] @ Rz.T)[:, :, None]], 2)
-            # TODO: mano_trans (la rotazione MANO avviene attorno al giunto radice, che dipende da beta)
+        
+        # Traslazione MANO coerente con flip e rotazione: polso = J0(beta) + trans, e il polso j3d[0]
+        # e' gia' specchiato e ruotato, quindi trans = polso - J0(beta), con il modello del lato
+        # che la mano ha adesso (destra dopo il flip).
+        lato_mano = "right" if (is_right or flip) else "left"
+        mano_trans = (j3d[0] - self.root_j[(lato_mano, meta["mano_calib"])]).astype(np.float32)
 
         if self.augment is not None:
             img_c = self.augment.photometric(np.ascontiguousarray(img_c))
