@@ -18,30 +18,30 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 from tqdm.auto import tqdm
 
-CAP_MM = 20.0   # oltre questa distanza il valore esatto non serve: si salva CAP_MM
+CAP_MM = 20.0
 
 
 # ------------------------------------------------------------------------- MANO
 def build_mano_layers(mano_dir):
     """Un ManoLayer per lato, con le impostazioni del toolkit DexYCB (PCA a 45 componenti, posa media non piatta)."""
-    from manopth.manolayer import ManoLayer   # import qui: serve solo per calcolare le distanze
+    from manopth.manolayer import ManoLayer  
     return {s: ManoLayer(mano_root=mano_dir, side=s, use_pca=True, ncomps=45, flat_hand_mean=False)
             for s in ("right", "left")}
 
 
 def load_betas(calib_dir, calib_name):
-    """Forma della mano (10 betas) della calibrazione indicata in meta.yml["mano_calib"]."""
+    """Apre mano_<nome>/mano.yml e restituisce i 10 β come array."""
     with open(os.path.join(calib_dir, f"mano_{calib_name}", "mano.yml")) as f:
         return np.array(yaml.safe_load(f)["betas"], dtype=np.float32)
 
 
 def mano_vertices(layer, pose_m, betas):
-    """pose_m (51,) di DexYCB -> vertici (778, 3) in metri, nel sistema della camera di pose_m."""
+    """Converte in tensori. [None] aggiunge davanti una dimensione "batch" di lunghezza 1, perché il layer lavora su gruppi di mani: (51,) → (1, 51)."""
     p = torch.from_numpy(pose_m.astype(np.float32))[None]       # (1, 51)
     b = torch.from_numpy(betas)[None]                           # (1, 10)
     with torch.no_grad():
         verts, _ = layer(p[:, :48], b, p[:, 48:51])             # posa PCA (3+45), forma, traslazione
-    return verts[0].numpy() / 1000.0                            # manopth restituisce mm
+    return verts[0].numpy() / 1000.0                            # manopth restituisce i vertici (1,778,3) in mm
 
 
 # ---------------------------------------------------------------------- Oggetti
@@ -74,7 +74,7 @@ class ObjectMesh:
 
 def load_object_meshes(models_dir, ycb_ids):
     """{id YCB: ObjectMesh} per gli oggetti indicati (models_dir = cartella models di YCB)."""
-    from dataset.dexycb_dataset import YCB_CLASSES   # import qui: evita l'import circolare con dexycb_dataset
+    from dataset.dexycb_dataset import YCB_CLASSES 
     return {i: ObjectMesh(os.path.join(models_dir, YCB_CLASSES[i], "textured_simple.obj"))
             for i in sorted(set(ycb_ids))}
 
@@ -102,7 +102,7 @@ def compute_contact_file(dataset_dir, models_dir, mano_dir, calib_dir, out_file,
     """Distanze di tutte le sequenze: se out_file esiste (e overwrite=False) le carica, altrimenti le
     calcola (~14 min per 100 sequenze) e le salva in out_file (.npz compresso)."""
     if os.path.exists(out_file) and not overwrite:
-        return dict(np.load(out_file))                             # gia' calcolato: pochi secondi
+        return dict(np.load(out_file))  
     if scenes is None:
         scenes = sorted(s for s in os.listdir(dataset_dir)
                         if os.path.isfile(os.path.join(dataset_dir, s, "meta.yml")))

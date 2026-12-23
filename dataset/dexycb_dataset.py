@@ -72,6 +72,7 @@ YCB_CLASSES = {
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
+IMG_W, IMG_H = 640, 480   # risoluzione delle immagini DexYCB (camere RealSense)
 
 def _rot_z(deg):
     """Ritorna la matrice per la rotazione di un punto 3D di deg gradi attorno all'asse z della camera (asse ottico)"""
@@ -158,7 +159,7 @@ def _mano_root_joints(mano_dir, betas):
 class DexYCBSubset(Dataset):
     def __init__(self, dataset_dir, split_file, mano_dir, split="train", img_size=256, bbox_scale=2.0,
                  frame_stride=1, flip_left=True, augment=None, calib_dir="dataset/calibration",
-                 contact_file=None, tau_mm=5.0):
+                 contact_file=None, tau_mm=5.0, min_joints_in_image=1):
         """
         Argomenti:
         dataset_dir:   cartella con le sequenze (es. data/raw/dex-ycb)
@@ -176,6 +177,8 @@ class DexYCBSubset(Dataset):
         contact_file:  .npz delle distanze mano-oggetto (dataset/contact.py, compute_contact_file);
                        None = nessuna etichetta di contatto
         tau_mm:        soglia di contatto in mm (5)
+        min_joints_in_image: minimo numero di joint 2D dentro l'immagine 640x480 per tenere il frame
+                    (1 = si scartano le mani tutte fuori dall'inquadratura; 0 = nessun filtro)
 
         Attributi della classe:
         dataset_dir:  str            /content/data/20200709-subject-01
@@ -191,7 +194,7 @@ class DexYCBSubset(Dataset):
         mano_pca:     dizionario     (chiave right/left e valore una tupla (componenti, media)=(array 45×45,  array (45,)) )
         betas:        dizionario     (chiave: nome della calibrazione MANO, nel nostro caso '20200709_140042_subject-01_right'; valore: array di 10 numeri)
         root_j:       dizionario     ((lato, calibrazione) -> polso MANO a riposo J0(beta), (3,) in metri)    
-        index:        lista di tuple (scene, camera, frame) per ogni campione CON MANO ANNOTATA (quelle con joint2d=-1 non vengono considerate)  
+        index:        lista di tuple (scene, camera, frame) per ogni campione con mano annotata e almeno min_joints_in_image joint dentro l'immagine
         contact:      diz o None     ((scena, frame) -> (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm))
         """
         # Cartella radice del dataset: tutti i percorsi dei file partono da qui.
@@ -224,6 +227,8 @@ class DexYCBSubset(Dataset):
         # Polso MANO a riposo J0(beta) per lato e calibrazione: serve per ricavare mano_trans.
         self.root_j = _mano_root_joints(mano_dir, self.betas)
         # Elenco di tutti i campioni (scena, telecamera, frame) con mano annotata, uno ogni frame_stride.
+        # Minimo numero di joint visibili nell'immagine per tenere un frame (filtro mani fuori inquadratura).
+        self.min_joints_in_image = min_joints_in_image
         self.index = self._build_index(frame_stride)
 
         # Soglia di contatto e etichette dell'oggetto attivo per ogni istante (scena, frame), se c'e' il file.
@@ -253,12 +258,18 @@ class DexYCBSubset(Dataset):
                 # I nomi hanno 6 cifre con zeri davanti: l'ordine alfabetico coincide con quello numerico.
                 label_files = sorted(glob.glob(os.path.join(camera_dir, "labels_*.npz")))
                 for path in label_files[::stride]:  # un file label ogni stride
-                    with np.load(path) as lab:  # carica la label e chiude il file alla fine
-                        j2d = lab["joint_2d"]
+                    with np.load(path) as lab:                     # carica la label e chiude il file alla fine
+                        j2d = lab["joint_2d"][0]                   # (21, 2) pixel nell'immagine intera
                     # In DexYCB i joint 2D valgono -1 quando la mano non e' annotata: il frame si scarta.
-                    if not np.all(j2d == -1):
-                        frame_id = int(os.path.basename(path)[7:13])  # "labels_000042.npz" -> 42
-                        index.append((scene, camera, frame_id))
+                    if np.all(j2d == -1):
+                        continue
+                    # Mano annotata ma fuori dall'inquadratura: il crop sarebbe quasi tutto nero.
+                    inside = ((j2d[:, 0] >= 0) & (j2d[:, 0] < IMG_W) &
+                              (j2d[:, 1] >= 0) & (j2d[:, 1] < IMG_H))
+                    if inside.sum() < self.min_joints_in_image:
+                        continue
+                    frame_id = int(os.path.basename(path)[7:13])   # "labels_000042.npz" -> 42
+                    index.append((scene, camera, frame_id))
         return index
 
     def _load_intrinsics(self):
@@ -381,9 +392,10 @@ class DexYCBSubset(Dataset):
             M = np.diag([-1, 1, 1]).astype(np.float32)     # oggetto: R -> M R M, t -> M t
             obj_poses = np.concatenate([M @ obj_poses[:, :, :3] @ M, (obj_poses[:, :, 3] @ M.T)[:, :, None]], 2)
 
+        # Box attorno alla mano
         lo, hi = j2d.min(0), j2d.max(0)
         center = (lo + hi) / 2
-        size = float((hi - lo).max()) * self.bbox_scale
+        size = float((hi - lo).max()) * self.bbox_scale # La box è larga il doppio rispetto al quadrato che contiene i joint2d
 
         rot = 0.0
         if self.augment is not None:
