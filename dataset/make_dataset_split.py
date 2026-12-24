@@ -4,7 +4,7 @@ Vincoli: stesso numero di mani destre e sinistre in val e test (differenza
 al massimo 1 se il totale e' dispari) e gruppi di forma bilanciati (differenza
 al massimo 1 per gruppo). Tra tutte le divisioni valide ne sceglie una con seed fisso.
 
-Uso: python dataset/make_val_test_split.py data/raw/dex-ycb [seed]
+Uso: python dataset/make_dataset_split.py data/raw/dex-ycb [seed]
 """
 import itertools, json, os, random, re, sys
 import yaml

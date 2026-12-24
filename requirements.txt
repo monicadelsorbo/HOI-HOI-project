@@ -1,1 +1,10 @@
-
+numpy
+opencv-python
+pyyaml
+torch
+torchvision
+scipy
+trimesh
+rtree
+tqdm
+git+https://github.com/hassony2/manopth.git
