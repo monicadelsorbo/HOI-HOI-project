@@ -83,8 +83,8 @@ def load_object_meshes(models_dir, ycb_ids):
 def sequence_vertex_distances(seq_dir, meta, meshes, layers, betas, cap_mm=CAP_MM):
     """Distanze (F, n_obj, 778) float16 in mm di una sequenza; NaN se mano o oggetto non annotati."""
     side = meta["mano_sides"][0]
-    p = np.load(os.path.join(seq_dir, "pose.npz"))
-    pose_m, pose_y = p["pose_m"][:, 0], p["pose_y"]                # (F, 51), (F, n_obj, 7): quat xyzw + t (m)
+    with np.load(os.path.join(seq_dir, "pose.npz")) as p:
+        pose_m, pose_y = p["pose_m"][:, 0], p["pose_y"]               # (F, 51), (F, n_obj, 7): quat xyzw + t (m)
     F, n_obj = pose_y.shape[:2]
     dist = np.full((F, n_obj, 778), np.nan, np.float16)
     for f in np.flatnonzero(~np.all(pose_m == 0, axis=1)):         # pose_m tutto 0 = mano non annotata

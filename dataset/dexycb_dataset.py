@@ -30,7 +30,7 @@ Output di __getitem__ (dizionario):
     joints_3d    (21,3)  metri, sistema della camera (dopo eventuale flip/rotazione)
     mano_pose    (48,)   asse-angolo: 3 rotazione globale + 45 dita (15 giunti x 3), formato HaMeR
     mano_betas   (10,)   forma della mano del soggetto (da calibration/mano_<nome>/mano.yml)
-    mano_trans   (3,)    traslazione MANO originale (TODO: non ancora aggiornata da flip/rotazione)
+    mano_trans   (3,)    traslazione MANO coerente con flip/rotazione: joints_3d[0] - J0(beta) 
     obj_pose     (3,4)   [R|t] dell'oggetto afferrato, sistema della camera (dopo eventuale flip/rotazione)
     obj_id       int     id YCB (1..21, vedi YCB_CLASSES)
     is_right     bool    lato ORIGINALE della mano (False = sinistra, quindi specchiata)
