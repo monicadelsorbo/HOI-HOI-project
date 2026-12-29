@@ -53,7 +53,7 @@ class ObjectMesh:
     def __init__(self, path):
         self.mesh = trimesh.load(path, force="mesh", process=False)
 
-        def winding_number(self, q, block=32):
+    def winding_number(self, q, block=32):
         """Numero di avvolgimento generalizzato dei punti q (N, 3) in coordinate oggetto (Jacobson et al. 2013):
         ~1 dentro, ~0 fuori, robusto ai buchi della mesh. Somma degli angoli solidi dei triangoli
         (Van Oosterom & Strackee 1983) divisa per 4 pi; si calcola a blocchi di punti per limitare la memoria."""
