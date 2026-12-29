@@ -9,6 +9,9 @@ File: {nome sequenza: array (F, 778) float32} in mm, distanza esatta (nessun tro
 vertice e' dentro l'oggetto, NaN se mano o oggetto non annotati.
 Una prima versione calcolava le distanze da tutti gli oggetti della scena: l'oggetto in contatto era sempre
 l'afferrato (0 eccezioni su 100 sequenze), quindi basta l'oggetto afferrato.
+
+Segno: con la normale nel punto piu' vicino, confermato per i vertici "dentro" con il numero di avvolgimento
+generalizzato (Jacobson et al., SIGGRAPH 2013), robusto lontano dalla superficie e ai buchi delle mesh YCB.
 """
 import os
 
@@ -50,14 +53,38 @@ class ObjectMesh:
     def __init__(self, path):
         self.mesh = trimesh.load(path, force="mesh", process=False)
 
+        def winding_number(self, q, block=32):
+        """Numero di avvolgimento generalizzato dei punti q (N, 3) in coordinate oggetto (Jacobson et al. 2013):
+        ~1 dentro, ~0 fuori, robusto ai buchi della mesh. Somma degli angoli solidi dei triangoli
+        (Van Oosterom & Strackee 1983) divisa per 4 pi; si calcola a blocchi di punti per limitare la memoria."""
+        tri = self.mesh.triangles                                         # (F, 3, 3)
+        w = np.empty(len(q))
+        for i in range(0, len(q), block):
+            r = tri[None] - q[i:i + block, None, None]                    # (n, F, 3, 3): vertici meno il punto
+            a, b, c = r[:, :, 0], r[:, :, 1], r[:, :, 2]
+            la, lb, lc = (np.linalg.norm(x, axis=-1) for x in (a, b, c))
+            num = np.einsum("nfk,nfk->nf", a, np.cross(b, c))            # a . (b x c)
+            den = (la * lb * lc + np.einsum("nfk,nfk->nf", a, b) * lc
+                   + np.einsum("nfk,nfk->nf", a, c) * lb + np.einsum("nfk,nfk->nf", b, c) * la)
+            w[i:i + block] = 2 * np.arctan2(num, den).sum(axis=1) / (4 * np.pi)
+        return np.abs(w)                    # abs: vale anche se la mesh ha le facce orientate al contrario
+
     def distance(self, v):
         """Vertici v (N, 3) in coordinate oggetto -> distanza esatta con segno (N,) in m; negativa se dentro."""
         p, d, tri = trimesh.proximity.closest_point(self.mesh, v)   # punto piu' vicino, distanza, triangolo
-        # Segno: normale nel punto piu' vicino = normali dei 3 vertici del triangolo pesate con le coordinate
-        # baricentriche di p (robusta sugli spigoli); il vertice e' dentro se (v - p) . n < 0.
-        bary = trimesh.triangles.points_to_barycentric(self.mesh.triangles[tri], p)
+        # 1) Segno veloce: normale nel punto piu' vicino (normali dei vertici pesate con le coordinate
+        #    baricentriche); per i triangoli degeneri (area 0) si usa la normale del triangolo.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bary = trimesh.triangles.points_to_barycentric(self.mesh.triangles[tri], p)
         n = np.einsum("ij,ijk->ik", bary, self.mesh.vertex_normals[self.mesh.faces[tri]])
+        bad = ~np.isfinite(n).all(axis=1)
+        n[bad] = self.mesh.face_normals[tri[bad]]
         inside = np.einsum("ij,ij->i", v - p, n) < 0
+        # 2) Lontano dalla superficie (spigoli, zone concave) la normale puo' sbagliare: chi risulta dentro
+        #    si conferma con il numero di avvolgimento (dentro se > 0,5).
+        cand = np.flatnonzero(inside)
+        if cand.size:
+            inside[cand] = self.winding_number(v[cand]) > 0.5
         return np.where(inside, -d, d)
 
 
