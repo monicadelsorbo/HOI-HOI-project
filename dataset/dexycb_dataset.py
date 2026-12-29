@@ -39,11 +39,11 @@ Output di __getitem__ (dizionario):
                          -> crop; joints_2d = proiezione di joints_3d con K, seguita da crop_affine
     meta         dict    scena, serial, frame, flip, rot
 
-    contact          bool    la mano tocca un oggetto in questo istante (soglia tau_mm)
-    active_obj_id    int     id YCB dell'oggetto attivo, -1 se nessun contatto
+    contact          bool    la mano tocca l'oggetto afferrato in questo istante (soglia tau_mm)
+    active_obj_id    int     id YCB dell'oggetto attivo (= afferrato) se c'e' contatto, -1 altrimenti
     active_obj_pose  (3,4)   [R|t] dell'oggetto attivo, trasformata come obj_pose; zeri se nessuno
-    contact_dist     float   distanza minima con segno (mm) dall'oggetto attivo, o dall'afferrato
-                             se non c'e' contatto (troncata a 20)
+    contact_dist     float   distanza minima con segno (mm, esatta) tra mano e oggetto afferrato;
+                             NaN se l'oggetto non e' annotato
 
 L'augmentation si applica solo se viene passato un oggetto `augment` (solo training).
 """
@@ -174,7 +174,7 @@ class DexYCBSubset(Dataset):
                        Passatelo solo al dataset di training.
         calib_dir:     cartella della calibrazione DexYCB, con intrinsics/<serial>_640x480.yml
                        e mano_<nome>/mano.yml (betas del soggetto)
-        contact_file:  .npz delle distanze mano-oggetto (dataset/contact.py, compute_contact_file);
+        contact_file:  .npz delle distanze mano - oggetto afferrato (dataset/contact.py, compute_contact_file);
                        None = nessuna etichetta di contatto
         tau_mm:        soglia di contatto in mm (5)
         min_joints_in_image: minimo numero di joint 2D dentro l'immagine 640x480 per tenere il frame
@@ -195,7 +195,7 @@ class DexYCBSubset(Dataset):
         betas:        dizionario     (chiave: nome della calibrazione MANO, nel nostro caso '20200709_140042_subject-01_right'; valore: array di 10 numeri)
         root_j:       dizionario     ((lato, calibrazione) -> polso MANO a riposo J0(beta), (3,) in metri)    
         index:        lista di tuple (scene, camera, frame) per ogni campione con mano annotata e almeno min_joints_in_image joint dentro l'immagine
-        contact:      diz o None     ((scena, frame) -> (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm))
+        contact:      diz o None     ((scena, frame) -> (indice in ycb_ids dell'oggetto attivo (= afferrato) o -1, distanza minima in mm))
         """
         # Cartella radice del dataset: tutti i percorsi dei file partono da qui.
         self.dataset_dir = dataset_dir
@@ -297,23 +297,22 @@ class DexYCBSubset(Dataset):
         """Etichette dell'oggetto attivo per ogni istante delle scene dello split, dal file delle distanze.
 
         Returns:
-            dict: {(scena, frame): (indice in ycb_ids dell'oggetto attivo o -1, distanza minima in mm)}.
+            dict: {(scena, frame): (indice in ycb_ids dell'oggetto attivo (= afferrato) o -1, distanza minima in mm)}.
         """
         # Import qui: contact.py importa YCB_CLASSES da questo file (import circolare) e richiede trimesh.
-        from dataset.contact import CAP_MM, frame_labels
+        from dataset.contact import frame_labels
         if not os.path.exists(contact_file):
             raise FileNotFoundError(f"{contact_file} non esiste: crearlo con dataset.contact.compute_contact_file")
         labels = {}
         with np.load(contact_file) as z:                            # si leggono solo le scene dello split
             for scene in self.scenes:
-                d_s = z[scene].astype(np.float32)                   # (F, n_obj, 778), mm, NaN = non annotato
+                d_s = z[scene].astype(np.float32)                   # (F, 778) mm dall'oggetto afferrato, NaN = non annotato
                 grasp = self.meta[scene]["grasp_ind"]
                 for f in range(len(d_s)):
-                    a, _ = frame_labels(d_s[f], grasp, tau_mm)  # frame_balels restituisce l'indice dell'oggetto attivo (-1 se nessuno), il secondo valore corrisponde a quanti oggetti sono in contatto.
-                    d = d_s[f, a if a >= 0 else grasp]              # d: le 778 distanze dell'oggetto attivo, oppure dell'afferrato se non c'è contatto.
-                    dist = CAP_MM if np.isnan(d).all() else float(np.nanmin(d)) # la distanza minima, ignorando i NaN (nanmin). Se sono tutte NaN (oggetto non annotato) si mette 20.
-                    labels[(scene, f)] = (a, dist)
+                    contact, _, dist = frame_labels(d_s[f], tau_mm)
+                    labels[(scene, f)] = (grasp if contact else -1, dist)   # attivo = afferrato, se c'e' contatto
         return labels
+        
     # -------------------------------------------------------------- campione
     def __len__(self):
         """Restituisce il numero di campioni del dataset."""
